@@ -7,6 +7,7 @@ import { RedisModule } from './redis/redis.module';
 import { AuthModule } from './auth/auth.module';
 import { EventsModule } from './events/events.module';
 import { QueueModule } from './queue/queue.module';
+import { HoldsModule } from './holds/holds.module';
 
 @Module({
   imports: [
@@ -18,6 +19,7 @@ import { QueueModule } from './queue/queue.module';
     AuthModule,
     EventsModule,
     QueueModule,
+    HoldsModule,
   ],
   controllers: [AppController],
   providers: [AppService],

@@ -144,6 +144,7 @@ model TicketHold {
   ticketTypeId   String     @db.Uuid
   queueEntryId   String     @db.Uuid
   quantity       Int
+  unitPrice      Int
   idempotencyKey String     @unique
   expiresAt      DateTime
   status         HoldStatus @default(ACTIVE)
