@@ -123,13 +123,14 @@ model QueueEntry {
   expiresAt          DateTime?
   createdAt          DateTime    @default(now())
   updatedAt          DateTime    @updatedAt
+  isPreSale Boolean @default(false)
 
   event Event @relation(fields: [eventId], references: [id], onDelete: Cascade)
   user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([eventId, userId])
   @@unique([eventId, sequence])
-  @@index([eventId, status, sequence])
+  @@index([eventId, status, isPreSale, sequence])
 }
 
 model TicketHold {
