@@ -5,17 +5,19 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-
-import { Prisma } from '../../generated/prisma';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateHoldDto } from './dto/create-hold.dto';
+import { HoldExpiryQueue } from './hold-expiry.queue';
+
+const HOLD_DURATION_MS = 5 * 60 * 1000;
+const MAX_TICKETS_PER_HOLD = 5;
 
 @Injectable()
 export class HoldsService {
-  private readonly HOLD_DURATION_MS = 5 * 60 * 1000;
-  private readonly MAX_TICKETS_PER_HOLD = 5;
-
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly holdExpiryQueue: HoldExpiryQueue,
+  ) {}
 
   async createHold(
     eventId: string,
@@ -24,93 +26,114 @@ export class HoldsService {
     idempotencyKey: string,
     dto: CreateHoldDto,
   ) {
-    // 1. Validate request.
-    if (
-      !idempotencyKey ||
-      idempotencyKey.trim().length === 0 ||
-      idempotencyKey.length > 255
-    ) {
+    // Basic request validation
+    if (!idempotencyKey || !idempotencyKey.trim()) {
       throw new BadRequestException(
-        'A valid Idempotency-Key header is required',
+        'Idempotency key is required',
+      );
+    }
+
+    if (idempotencyKey.length > 255) {
+      throw new BadRequestException(
+        'Idempotency key cannot exceed 255 characters',
       );
     }
 
     if (
-      !Number.isInteger(dto.quantity) ||
       dto.quantity < 1 ||
-      dto.quantity > this.MAX_TICKETS_PER_HOLD
+      dto.quantity > MAX_TICKETS_PER_HOLD
     ) {
       throw new BadRequestException(
-        'Ticket quantity must be between 1 and 5',
+        `You can hold between 1 and ${MAX_TICKETS_PER_HOLD} tickets`,
       );
     }
 
-    return this.prisma.$transaction(async (tx) => {
-      // 2. Lock the queue entry.
-      // This serializes hold creation for the same admission.
-      const entries = await tx.$queryRaw<
-        {
-          id: string;
-          userId: string;
-          eventId: string;
-          status: string;
-          expiresAt: Date | null;
-        }[]
-      >(Prisma.sql`
-        SELECT
-          "id",
-          "userId",
-          "eventId",
-          "status",
-          "expiresAt"
+    const hold = await this.prisma.$transaction(async (tx) => {
+      /*
+       * 1. Lock the queue entry.
+       *
+       * This prevents concurrent requests from using the same
+       * admission to create multiple holds.
+       */
+      const queueEntries = await tx.$queryRaw<
+        { id: string }[]
+      >`
+        SELECT "id"
         FROM "QueueEntry"
         WHERE "id" = ${queueEntryId}::uuid
+          AND "eventId" = ${eventId}::uuid
+          AND "userId" = ${userId}::uuid
         FOR UPDATE
-      `);
+      `;
 
-      const entry = entries[0];
-
-      if (
-        !entry ||
-        entry.userId !== userId ||
-        entry.eventId !== eventId ||
-        entry.status !== 'ADMITTED' ||
-        !entry.expiresAt ||
-        entry.expiresAt.getTime() <= Date.now()
-      ) {
+      if (queueEntries.length === 0) {
         throw new ConflictException(
-          'Queue admission is no longer valid',
+          'Invalid queue admission',
         );
       }
 
-      // 3. Check idempotency.
-      const existingByKey = await tx.ticketHold.findUnique({
-        where: { idempotencyKey },
+      const queueEntry = await tx.queueEntry.findUnique({
+        where: {
+          id: queueEntryId,
+        },
+        select: {
+          id: true,
+          status: true,
+          expiresAt: true,
+        },
       });
 
-      if (existingByKey) {
-        const sameRequest =
-          existingByKey.userId === userId &&
-          existingByKey.queueEntryId === queueEntryId &&
-          existingByKey.ticketTypeId === dto.ticketTypeId &&
-          existingByKey.quantity === dto.quantity;
+      if (
+        !queueEntry ||
+        queueEntry.status !== 'ADMITTED' ||
+        !queueEntry.expiresAt ||
+        queueEntry.expiresAt <= new Date()
+      ) {
+        throw new ConflictException(
+          'Your queue admission has expired or is invalid',
+        );
+      }
 
-        if (!sameRequest) {
+      /*
+       * 2. Check idempotency.
+       *
+       * A retry with the same key and same request returns
+       * the original hold instead of reserving inventory again.
+       */
+      const existingHold = await tx.ticketHold.findUnique({
+        where: {
+          idempotencyKey,
+        },
+      });
+
+      if (existingHold) {
+        const isSameRequest =
+          existingHold.userId === userId &&
+          existingHold.ticketTypeId === dto.ticketTypeId &&
+          existingHold.queueEntryId === queueEntryId &&
+          existingHold.quantity === dto.quantity;
+
+        if (!isSameRequest) {
           throw new ConflictException(
-            'Idempotency key was already used for a different request',
+            'Idempotency key has already been used for a different request',
           );
         }
 
-        return existingByKey;
+        return existingHold;
       }
 
-      // 4. Prevent reuse after a hold has been converted.
+      /*
+       * 3. Prevent reuse of an admission that has already
+       * been converted into a booking.
+       */
       const convertedHold = await tx.ticketHold.findFirst({
         where: {
           queueEntryId,
           status: 'CONVERTED',
         },
-        select: { id: true },
+        select: {
+          id: true,
+        },
       });
 
       if (convertedHold) {
@@ -119,14 +142,26 @@ export class HoldsService {
         );
       }
 
-      // 5. Release an expired active hold, if one exists.
+      /*
+       * 4. Expire any previous hold that has passed its expiry.
+       *
+       * The conditional update ensures inventory is released
+       * only once.
+       */
       const now = new Date();
 
       const expiredHold = await tx.ticketHold.findFirst({
         where: {
           queueEntryId,
           status: 'ACTIVE',
-          expiresAt: { lte: now },
+          expiresAt: {
+            lte: now,
+          },
+        },
+        select: {
+          id: true,
+          ticketTypeId: true,
+          quantity: true,
         },
       });
 
@@ -135,15 +170,15 @@ export class HoldsService {
           where: {
             id: expiredHold.id,
             status: 'ACTIVE',
-            expiresAt: { lte: now },
+            expiresAt: {
+              lte: now,
+            },
           },
           data: {
             status: 'EXPIRED',
           },
         });
 
-        // Release reserved inventory only if the hold
-        // was successfully transitioned to EXPIRED.
         if (expiryResult.count === 1) {
           const releaseResult = await tx.ticketType.updateMany({
             where: {
@@ -161,48 +196,67 @@ export class HoldsService {
 
           if (releaseResult.count !== 1) {
             throw new Error(
-              'Inventory reservation could not be released',
+              `Failed to release inventory for expired hold ${expiredHold.id}`,
             );
           }
         }
       }
 
-      // 6. Ensure there is no other active hold.
+      /*
+       * 5. Ensure there is no other active hold for this
+       * queue admission.
+       */
       const activeHold = await tx.ticketHold.findFirst({
         where: {
           queueEntryId,
           status: 'ACTIVE',
         },
+        select: {
+          id: true,
+        },
       });
 
       if (activeHold) {
         throw new ConflictException(
-          'An active ticket hold already exists for this admission',
+          'An active hold already exists for this queue admission',
         );
       }
 
-      // 7. Atomically reserve inventory.
-      const inventory = await tx.$queryRaw<
+      /*
+       * 6. Atomically reserve inventory.
+       *
+       * PostgreSQL performs the availability check and increment
+       * in one statement. This prevents overselling when multiple
+       * users try to reserve tickets simultaneously.
+       *
+       * Price is read from the database and saved as a snapshot
+       * in the hold.
+       */
+      const reservedTickets = await tx.$queryRaw<
         { id: string; price: number }[]
-      >(Prisma.sql`
+      >`
         UPDATE "TicketType"
         SET
           "reservedQuantity" = "reservedQuantity" + ${dto.quantity},
           "updatedAt" = NOW()
-        WHERE "id" = ${dto.ticketTypeId}::uuid
+        WHERE
+          "id" = ${dto.ticketTypeId}::uuid
           AND "eventId" = ${eventId}::uuid
-          AND "totalQuantity" - "reservedQuantity" - "soldQuantity"
-              >= ${dto.quantity}
+          AND (
+            "totalQuantity" - "reservedQuantity" - "soldQuantity"
+          ) >= ${dto.quantity}
         RETURNING "id", "price"
-      `);
+      `;
 
-      if (inventory.length === 0) {
+      if (reservedTickets.length === 0) {
         const ticketType = await tx.ticketType.findFirst({
           where: {
             id: dto.ticketTypeId,
             eventId,
           },
-          select: { id: true },
+          select: {
+            id: true,
+          },
         });
 
         if (!ticketType) {
@@ -212,39 +266,61 @@ export class HoldsService {
         }
 
         throw new ConflictException(
-          'Not enough tickets are currently available',
+          'Not enough tickets available',
         );
       }
 
-      // 8. Calculate hold expiry.
+      const ticketPrice = reservedTickets[0].price;
+
+      /*
+       * 7. Create the hold with a five-minute expiry.
+       */
       const expiresAt = new Date(
-        now.getTime() + this.HOLD_DURATION_MS,
+        Date.now() + HOLD_DURATION_MS,
       );
 
-      // 9. Create hold and save the ticket price snapshot.
-      // If this fails, the inventory update rolls back too.
-      return tx.ticketHold.create({
+      const createdHold = await tx.ticketHold.create({
         data: {
           userId,
           ticketTypeId: dto.ticketTypeId,
           queueEntryId,
           quantity: dto.quantity,
-          unitPrice: inventory[0].price,
+          unitPrice: ticketPrice,
           idempotencyKey,
           expiresAt,
           status: 'ACTIVE',
         },
         select: {
           id: true,
+          userId: true,
           ticketTypeId: true,
           queueEntryId: true,
           quantity: true,
           unitPrice: true,
+          idempotencyKey: true,
           expiresAt: true,
           status: true,
           createdAt: true,
+          updatedAt: true,
         },
       });
+
+      return createdHold;
     });
+
+    /*
+     * 8. Schedule automatic expiry AFTER the database transaction
+     * commits.
+     *
+     * This also safely handles retries for an existing active hold.
+     */
+    if (hold.status === 'ACTIVE') {
+      await this.holdExpiryQueue.scheduleExpiry(
+        hold.id,
+        hold.expiresAt,
+      );
+    }
+
+    return hold;
   }
 }
