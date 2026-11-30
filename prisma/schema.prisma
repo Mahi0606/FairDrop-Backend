@@ -131,7 +131,6 @@ model QueueEntry {
   event Event @relation(fields: [eventId], references: [id], onDelete: Cascade)
   user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@unique([eventId, userId])
   @@unique([eventId, sequence])
   @@unique([eventId, cohortOrder])
   @@index([eventId, status, isPreSale, cohortOrder, sequence])
