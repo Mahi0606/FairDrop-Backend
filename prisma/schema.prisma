@@ -1,0 +1,203 @@
+generator client {
+  provider = "prisma-client-js"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  BUYER
+  ORGANIZER
+  ADMIN
+}
+
+enum EventStatus {
+  DRAFT
+  PUBLISHED
+  SALES_CLOSED
+  CANCELLED
+}
+
+enum QueueStatus {
+  WAITING
+  ADMITTED
+  EXPIRED
+  LEFT
+}
+
+enum HoldStatus {
+  ACTIVE
+  EXPIRED
+  CONVERTED
+}
+
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  EXPIRED
+  CANCELLED
+}
+
+enum PaymentStatus {
+  CREATED
+  SUCCESS
+  FAILED
+  REFUNDED
+}
+
+enum WebhookStatus {
+  RECEIVED
+  PROCESSED
+  FAILED_RETRYABLE
+}
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  name         String
+  email        String   @unique
+  passwordHash String
+  role         UserRole @default(BUYER)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  organizedEvents Event[]      @relation("EventOrganizer")
+  queueEntries    QueueEntry[]
+  holds           TicketHold[]
+  bookings        Booking[]
+}
+
+model Event {
+  id           String      @id @default(uuid()) @db.Uuid
+  organizerId  String      @db.Uuid
+  title        String
+  slug         String      @unique
+  description  String      @db.Text
+  venue        String
+  startsAt     DateTime
+  endsAt       DateTime
+  salesStartAt DateTime
+  salesEndAt   DateTime
+  status       EventStatus @default(DRAFT)
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+
+  organizer    User         @relation("EventOrganizer", fields: [organizerId], references: [id])
+  ticketTypes  TicketType[]
+  queueEntries QueueEntry[]
+
+  @@index([status, salesStartAt])
+  @@index([organizerId])
+}
+
+model TicketType {
+  id               String   @id @default(uuid()) @db.Uuid
+  eventId          String   @db.Uuid
+  name             String
+  description      String?
+  price            Int
+  totalQuantity    Int
+  reservedQuantity Int      @default(0)
+  soldQuantity     Int      @default(0)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  event    Event        @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  holds    TicketHold[]
+  bookings Booking[]
+
+  @@index([eventId])
+}
+
+model QueueEntry {
+  id                 String      @id @default(uuid()) @db.Uuid
+  eventId            String      @db.Uuid
+  userId             String      @db.Uuid
+  sequence           BigInt
+  status             QueueStatus @default(WAITING)
+  admissionTokenHash String?
+  joinedAt           DateTime    @default(now())
+  admittedAt         DateTime?
+  expiresAt          DateTime?
+  createdAt          DateTime    @default(now())
+  updatedAt          DateTime    @updatedAt
+
+  event Event @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([eventId, userId])
+  @@unique([eventId, sequence])
+  @@index([eventId, status, sequence])
+}
+
+model TicketHold {
+  id             String     @id @default(uuid()) @db.Uuid
+  userId         String     @db.Uuid
+  ticketTypeId   String     @db.Uuid
+  quantity       Int
+  idempotencyKey String     @unique
+  expiresAt      DateTime
+  status         HoldStatus @default(ACTIVE)
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  user       User       @relation(fields: [userId], references: [id])
+  ticketType TicketType @relation(fields: [ticketTypeId], references: [id])
+  booking    Booking?
+
+  @@index([status, expiresAt])
+}
+
+model Booking {
+  id           String        @id @default(uuid()) @db.Uuid
+  userId       String        @db.Uuid
+  ticketTypeId String        @db.Uuid
+  holdId       String        @unique @db.Uuid
+  quantity     Int
+  totalAmount  Int
+  status       BookingStatus @default(PENDING)
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  user       User       @relation(fields: [userId], references: [id])
+  ticketType TicketType @relation(fields: [ticketTypeId], references: [id])
+  hold       TicketHold @relation(fields: [holdId], references: [id])
+  payments   Payment[]
+
+  @@index([userId, createdAt])
+  @@index([status])
+}
+
+model Payment {
+  id                String        @id @default(uuid()) @db.Uuid
+  bookingId         String        @db.Uuid
+  providerOrderId   String        @unique
+  providerPaymentId String?       @unique
+  amount            Int
+  status            PaymentStatus @default(CREATED)
+  idempotencyKey    String        @unique
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  booking       Booking        @relation(fields: [bookingId], references: [id])
+  webhookEvents WebhookEvent[]
+
+  @@index([bookingId])
+}
+
+model WebhookEvent {
+  id              String        @id @default(uuid()) @db.Uuid
+  providerEventId String        @unique
+  paymentId       String?       @db.Uuid
+  eventType       String
+  payload         Json
+  status          WebhookStatus @default(RECEIVED)
+  processedAt     DateTime?
+  createdAt       DateTime      @default(now())
+
+  payment Payment? @relation(fields: [paymentId], references: [id])
+
+  @@index([status, createdAt])
+}
