@@ -3,9 +3,11 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  UnauthorizedException,
 } from '@nestjs/common';
 
-import { createHmac, createHash } from 'crypto';
+import { createHmac, createHash, timingSafeEqual } from 'crypto';
+
 import { ConfigService } from '@nestjs/config';
 
 import { Prisma } from '../../generated/prisma';
@@ -50,6 +52,125 @@ export class QueueService {
 
   private hashAdmissionToken(token: string): string {
     return createHash('sha256').update(token).digest('hex');
+  }
+
+  // --------------------------------------------------
+  // ADMISSION TOKEN VERIFICATION
+  // --------------------------------------------------
+
+  async verifyAdmissionToken(token: string, userId: string, eventId: string) {
+    if (!token || !userId || !eventId) {
+      throw new UnauthorizedException('Invalid admission credentials');
+    }
+
+    // 1. Split token into payload and signature.
+    const parts = token.split('.');
+
+    if (parts.length !== 2) {
+      throw new UnauthorizedException('Malformed admission token');
+    }
+
+    const [payload, receivedSignature] = parts;
+
+    // 2. Recalculate the expected signature.
+    const secret = this.configService.getOrThrow<string>(
+      'QUEUE_ADMISSION_SECRET',
+    );
+
+    const expectedSignature = createHmac('sha256', secret)
+      .update(payload)
+      .digest();
+
+    let actualSignature: Buffer;
+
+    if (!/^[A-Za-z0-9_-]+$/.test(receivedSignature)) {
+      throw new UnauthorizedException('Invalid token signature');
+    }
+
+    actualSignature = Buffer.from(receivedSignature, 'base64url');
+
+    // 3. Compare signatures safely.
+    if (
+      actualSignature.length !== expectedSignature.length ||
+      !timingSafeEqual(actualSignature, expectedSignature)
+    ) {
+      throw new UnauthorizedException('Invalid token signature');
+    }
+
+    // 4. Decode and validate payload.
+    let decoded: {
+      sub: string;
+      eventId: string;
+      entryId: string;
+      exp: number;
+    };
+
+    try {
+      decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    } catch {
+      throw new UnauthorizedException('Invalid token payload');
+    }
+
+    if (
+      typeof decoded.sub !== 'string' ||
+      typeof decoded.eventId !== 'string' ||
+      typeof decoded.entryId !== 'string' ||
+      typeof decoded.exp !== 'number' ||
+      !Number.isInteger(decoded.exp)
+    ) {
+      throw new UnauthorizedException('Invalid token payload');
+    }
+
+    // 5. Validate token ownership.
+    if (decoded.sub !== userId || decoded.eventId !== eventId) {
+      throw new UnauthorizedException(
+        'Admission token does not belong to this user or event',
+      );
+    }
+
+    // 6. Validate token expiration.
+    const now = Math.floor(Date.now() / 1000);
+
+    if (decoded.exp <= now) {
+      throw new UnauthorizedException('Admission token has expired');
+    }
+
+    // 7. Verify the queue entry in PostgreSQL.
+    const entry = await this.prisma.queueEntry.findUnique({
+      where: {
+        id: decoded.entryId,
+      },
+    });
+
+    if (
+      !entry ||
+      entry.userId !== userId ||
+      entry.eventId !== eventId ||
+      entry.status !== 'ADMITTED' ||
+      !entry.expiresAt ||
+      entry.expiresAt.getTime() <= Date.now() ||
+      Math.floor(entry.expiresAt.getTime() / 1000) !== decoded.exp
+    ) {
+      throw new UnauthorizedException('Queue admission is no longer valid');
+    }
+
+    // 8. Verify that this exact token was issued for this entry.
+    const receivedHash = Buffer.from(this.hashAdmissionToken(token), 'hex');
+
+    if (!entry.admissionTokenHash) {
+      throw new UnauthorizedException('Admission token is invalid');
+    }
+
+    const storedHash = Buffer.from(entry.admissionTokenHash, 'hex');
+
+    if (
+      receivedHash.length !== storedHash.length ||
+      !timingSafeEqual(receivedHash, storedHash)
+    ) {
+      throw new UnauthorizedException('Admission token is invalid');
+    }
+
+    return entry;
   }
 
   // --------------------------------------------------
@@ -188,8 +309,7 @@ export class QueueService {
       const sequence = updatedEvents[0].queueSequenceCounter;
 
       // Only users joining before sales start enter the pre-sale cohort.
-      const isPreSale =
-        now < event.salesStartAt && finalizedAt === null;
+      const isPreSale = now < event.salesStartAt && finalizedAt === null;
 
       return tx.queueEntry.create({
         data: {
@@ -274,9 +394,7 @@ export class QueueService {
       });
 
       if (!entry) {
-        throw new NotFoundException(
-          'No waiting queue entry found',
-        );
+        throw new NotFoundException('No waiting queue entry found');
       }
 
       // Conditional update prevents changing an entry
@@ -292,9 +410,7 @@ export class QueueService {
       });
 
       if (result.count === 0) {
-        throw new BadRequestException(
-          'Queue entry is no longer waiting',
-        );
+        throw new BadRequestException('Queue entry is no longer waiting');
       }
 
       return {
@@ -308,14 +424,8 @@ export class QueueService {
   // --------------------------------------------------
 
   async admitNext(eventId: string, batchSize = 50) {
-    if (
-      !Number.isInteger(batchSize) ||
-      batchSize < 1 ||
-      batchSize > 100
-    ) {
-      throw new BadRequestException(
-        'Batch size must be between 1 and 100',
-      );
+    if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 100) {
+      throw new BadRequestException('Batch size must be between 1 and 100');
     }
 
     return this.prisma.$transaction(async (tx) => {
@@ -360,12 +470,7 @@ export class QueueService {
 
       // Ensure the pre-sale cohort is randomized before admission.
       if (!event.queueCohortFinalizedAt) {
-        await this.finalizePreSaleCohort(
-          tx,
-          eventId,
-          null,
-          now,
-        );
+        await this.finalizePreSaleCohort(tx, eventId, null, now);
       }
 
       // Select the next users in fair queue order.
@@ -389,9 +494,7 @@ export class QueueService {
         FOR UPDATE SKIP LOCKED
       `);
 
-      const expiresAt = new Date(
-        now.getTime() + 5 * 60 * 1000,
-      );
+      const expiresAt = new Date(now.getTime() + 5 * 60 * 1000);
 
       const admitted: {
         entryId: string;
