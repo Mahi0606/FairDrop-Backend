@@ -125,11 +125,13 @@ model QueueEntry {
   expiresAt          DateTime?
   createdAt          DateTime    @default(now())
   updatedAt          DateTime    @updatedAt
-  isPreSale Boolean @default(false)
-  cohortOrder BigInt?
+  isPreSale           Boolean     @default(false)
+  cohortOrder         BigInt?
 
   event Event @relation(fields: [eventId], references: [id], onDelete: Cascade)
   user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  holds TicketHold[]
 
   @@unique([eventId, sequence])
   @@unique([eventId, cohortOrder])
@@ -140,6 +142,7 @@ model TicketHold {
   id             String     @id @default(uuid()) @db.Uuid
   userId         String     @db.Uuid
   ticketTypeId   String     @db.Uuid
+  queueEntryId   String     @db.Uuid
   quantity       Int
   idempotencyKey String     @unique
   expiresAt      DateTime
@@ -149,9 +152,11 @@ model TicketHold {
 
   user       User       @relation(fields: [userId], references: [id])
   ticketType TicketType @relation(fields: [ticketTypeId], references: [id])
+  queueEntry QueueEntry @relation(fields: [queueEntryId], references: [id], onDelete: Restrict)
   booking    Booking?
 
   @@index([status, expiresAt])
+  @@index([queueEntryId])
 }
 
 model Booking {
