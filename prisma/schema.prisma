@@ -83,6 +83,8 @@ model Event {
   status       EventStatus @default(DRAFT)
   createdAt    DateTime    @default(now())
   updatedAt    DateTime    @updatedAt
+  queueSequenceCounter  BigInt   @default(0)
+  queueCohortFinalizedAt DateTime?
 
   organizer    User         @relation("EventOrganizer", fields: [organizerId], references: [id])
   ticketTypes  TicketType[]
@@ -124,13 +126,15 @@ model QueueEntry {
   createdAt          DateTime    @default(now())
   updatedAt          DateTime    @updatedAt
   isPreSale Boolean @default(false)
+  cohortOrder BigInt?
 
   event Event @relation(fields: [eventId], references: [id], onDelete: Cascade)
   user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([eventId, userId])
   @@unique([eventId, sequence])
-  @@index([eventId, status, isPreSale, sequence])
+  @@unique([eventId, cohortOrder])
+  @@index([eventId, status, isPreSale, cohortOrder, sequence])
 }
 
 model TicketHold {
