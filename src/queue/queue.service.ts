@@ -12,12 +12,14 @@ import { ConfigService } from '@nestjs/config';
 
 import { Prisma } from '../../generated/prisma';
 import { PrismaService } from '../prisma/prisma.service';
+import { RedisService } from '../redis/redis.service';
 
 @Injectable()
 export class QueueService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly configService: ConfigService,
+    private readonly redisService: RedisService,
   ) {}
 
   // --------------------------------------------------
@@ -343,12 +345,17 @@ export class QueueService {
     }
 
     if (entry.status === 'ADMITTED') {
+      const token = await this.redisService
+        .getClient()
+        .get(`queue:admission:${entry.id}`);
+
       return {
         entryId: entry.id,
         status: entry.status,
         position: 0,
         message: 'You are admitted. You can proceed to booking.',
         expiresAt: entry.expiresAt,
+        admissionToken: token,
       };
     }
 
@@ -423,37 +430,49 @@ export class QueueService {
   // ADMIT NEXT USERS
   // --------------------------------------------------
 
-  async admitNext(eventId: string, batchSize = 50) {
+  async admitNext(
+    eventId: string,
+    requesterId: string,
+    requesterRole: string,
+    batchSize = 50,
+  ) {
     if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 100) {
       throw new BadRequestException('Batch size must be between 1 and 100');
     }
 
-    return this.prisma.$transaction(async (tx) => {
-      // Lock event to coordinate admission and cohort finalization.
+    const admitted = await this.prisma.$transaction(async (tx) => {
       const events = await tx.$queryRaw<
         {
           id: string;
           status: string;
+          organizerId: string;
           salesStartAt: Date;
           salesEndAt: Date;
           queueCohortFinalizedAt: Date | null;
         }[]
       >(Prisma.sql`
-        SELECT
-          "id",
-          "status",
-          "salesStartAt",
-          "salesEndAt",
-          "queueCohortFinalizedAt"
-        FROM "Event"
-        WHERE "id" = ${eventId}::uuid
-        FOR UPDATE
-      `);
+      SELECT
+        "id",
+        "status",
+        "organizerId",
+        "salesStartAt",
+        "salesEndAt",
+        "queueCohortFinalizedAt"
+      FROM "Event"
+      WHERE "id" = ${eventId}::uuid
+      FOR UPDATE
+    `);
 
       const event = events[0];
 
       if (!event) {
         throw new NotFoundException('Event not found');
+      }
+
+      if (requesterRole !== 'ADMIN' && event.organizerId !== requesterId) {
+        throw new ForbiddenException(
+          'You are not allowed to admit users for this event',
+        );
       }
 
       const now = new Date();
@@ -468,35 +487,28 @@ export class QueueService {
         );
       }
 
-      // Ensure the pre-sale cohort is randomized before admission.
       if (!event.queueCohortFinalizedAt) {
         await this.finalizePreSaleCohort(tx, eventId, null, now);
       }
 
-      // Select the next users in fair queue order.
       const entries = await tx.$queryRaw<
-        {
-          id: string;
-          userId: string;
-        }[]
+        { id: string; userId: string }[]
       >(Prisma.sql`
-        SELECT
-          "id",
-          "userId"
-        FROM "QueueEntry"
-        WHERE "eventId" = ${eventId}::uuid
-          AND "status" = 'WAITING'
-        ORDER BY
-          "isPreSale" DESC,
-          "cohortOrder" ASC NULLS LAST,
-          "sequence" ASC
-        LIMIT ${batchSize}
-        FOR UPDATE SKIP LOCKED
-      `);
+      SELECT "id", "userId"
+      FROM "QueueEntry"
+      WHERE "eventId" = ${eventId}::uuid
+        AND "status" = 'WAITING'
+      ORDER BY
+        "isPreSale" DESC,
+        "cohortOrder" ASC NULLS LAST,
+        "sequence" ASC
+      LIMIT ${batchSize}
+      FOR UPDATE SKIP LOCKED
+    `);
 
       const expiresAt = new Date(now.getTime() + 5 * 60 * 1000);
 
-      const admitted: {
+      const result: {
         entryId: string;
         userId: string;
         token: string;
@@ -512,9 +524,7 @@ export class QueueService {
         );
 
         await tx.queueEntry.update({
-          where: {
-            id: entry.id,
-          },
+          where: { id: entry.id },
           data: {
             status: 'ADMITTED',
             admittedAt: now,
@@ -523,7 +533,7 @@ export class QueueService {
           },
         });
 
-        admitted.push({
+        result.push({
           entryId: entry.id,
           userId: entry.userId,
           token,
@@ -531,11 +541,34 @@ export class QueueService {
         });
       }
 
-      return {
-        eventId,
-        admittedCount: admitted.length,
-        admitted,
-      };
+      return result;
     });
+
+    // Store raw tokens only after the database transaction commits.
+    const redis = this.redisService.getClient();
+
+    await Promise.all(
+      admitted.map((entry) =>
+        redis.set(
+          `queue:admission:${entry.entryId}`,
+          entry.token,
+          'EX',
+          Math.max(
+            1,
+            Math.ceil((entry.expiresAt.getTime() - Date.now()) / 1000),
+          ),
+        ),
+      ),
+    );
+
+    // Never expose buyers' tokens in the organiser's response.
+    return {
+      eventId,
+      admittedCount: admitted.length,
+      admittedEntries: admitted.map((entry) => ({
+        entryId: entry.entryId,
+        expiresAt: entry.expiresAt,
+      })),
+    };
   }
 }

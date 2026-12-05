@@ -6,13 +6,14 @@ import {
   UseGuards,
   Sse,
   MessageEvent,
-  NotFoundException,
 } from '@nestjs/common';
 
 import { Observable, interval, from, switchMap, map } from 'rxjs';
 import { QueueService } from './queue.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
+import { RolesGuard } from '../auth/guards/roles.guard';
+import { Roles } from '../auth/decorators/roles.decorator';
 
 @Controller('events/:eventId/queue')
 @UseGuards(JwtAuthGuard)
@@ -54,5 +55,15 @@ export class QueueController {
     @CurrentUser() user: { id: string },
   ) {
     return this.queueService.leaveQueue(eventId, user.id);
+  }
+
+  @Post('admit')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('ORGANIZER', 'ADMIN')
+  admitNext(
+    @Param('eventId') eventId: string,
+    @CurrentUser() user: { id: string; role: string },
+  ) {
+    return this.queueService.admitNext(eventId, user.id, user.role);
   }
 }
