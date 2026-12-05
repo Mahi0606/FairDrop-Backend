@@ -9,6 +9,7 @@ import { EventsModule } from './events/events.module';
 import { QueueModule } from './queue/queue.module';
 import { HoldsModule } from './holds/holds.module';
 import { BookingsModule } from './bookings/bookings.module';
+import { PaymentsModule } from './payments/payments.module';
 
 @Module({
   imports: [
@@ -22,6 +23,7 @@ import { BookingsModule } from './bookings/bookings.module';
     QueueModule,
     HoldsModule,
     BookingsModule,
+    PaymentsModule,
   ],
   controllers: [AppController],
   providers: [AppService],

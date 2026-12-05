@@ -182,7 +182,7 @@ model Booking {
 
 model Payment {
   id                String        @id @default(uuid()) @db.Uuid
-  bookingId         String        @db.Uuid
+  bookingId         String        @unique     @db.Uuid
   providerOrderId   String?        @unique
   providerPaymentId String?       @unique
   amount            Int
