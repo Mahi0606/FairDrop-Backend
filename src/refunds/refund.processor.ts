@@ -56,10 +56,7 @@ export class RefundProcessor implements OnModuleInit, OnModuleDestroy {
     });
 
     this.worker.on('failed', (job, error) => {
-      this.logger.error(
-        `Refund job failed: ${job?.id}`,
-        error.stack,
-      );
+      this.logger.error(`Refund job failed: ${job?.id}`, error.stack);
     });
 
     this.worker.on('error', (error) => {
@@ -81,15 +78,13 @@ export class RefundProcessor implements OnModuleInit, OnModuleDestroy {
       throw new Error(`Refund not found: ${refundId}`);
     }
 
-    // A completed refund must never be submitted again.
-    if (refund.status === 'SUCCESS') {
+    // Never submit a completed or already-submitted refund again.
+    if (refund.status === 'SUCCESS' || refund.providerRefundId) {
       return;
     }
 
     if (!refund.payment.providerPaymentId) {
-      throw new Error(
-        `Razorpay payment ID missing for refund: ${refundId}`,
-      );
+      throw new Error(`Razorpay payment ID missing for refund: ${refundId}`);
     }
 
     if (
@@ -102,29 +97,50 @@ export class RefundProcessor implements OnModuleInit, OnModuleDestroy {
     }
 
     const keyId = this.configService.get<string>('RAZORPAY_KEY_ID');
-    const keySecret = this.configService.get<string>(
-      'RAZORPAY_KEY_SECRET',
-    );
+    const keySecret = this.configService.get<string>('RAZORPAY_KEY_SECRET');
 
     if (!keyId || !keySecret) {
       throw new Error('Razorpay credentials are not configured');
     }
 
-    // Persist PROCESSING before making the external API request.
-    await this.prisma.refund.updateMany({
+    // Atomically claim the refund.
+    // Only PENDING refunds or PROCESSING refunds with expired leases
+    // can be claimed.
+    const now = new Date();
+    const leaseUntil = new Date(now.getTime() + 60_000);
+
+    const claim = await this.prisma.refund.updateMany({
       where: {
         id: refund.id,
-        status: { in: ['PENDING', 'PROCESSING'] },
+        providerRefundId: null,
+        OR: [
+          { status: 'PENDING' },
+          {
+            status: 'PROCESSING',
+            OR: [
+              { processingLeaseUntil: null },
+              { processingLeaseUntil: { lte: now } },
+            ],
+          },
+        ],
       },
       data: {
         status: 'PROCESSING',
+        processingLeaseUntil: leaseUntil,
         failureReason: null,
       },
     });
 
-    const credentials = Buffer.from(
-      `${keyId}:${keySecret}`,
-    ).toString('base64');
+    // Another worker owns it, it was already submitted,
+    // or its state no longer permits processing.
+    if (claim.count === 0) {
+      this.logger.debug(
+        `Refund not claimed; skipping duplicate job: ${refund.id}`,
+      );
+      return;
+    }
+
+    const credentials = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
 
     const response = await fetch(
       `https://api.razorpay.com/v1/payments/${refund.payment.providerPaymentId}/refund`,
@@ -146,13 +162,14 @@ export class RefundProcessor implements OnModuleInit, OnModuleDestroy {
     if (!response.ok) {
       const errorBody = await response.text();
 
+      // Keep the lease until it expires. BullMQ can retry the job,
+      // and the next attempt will use the same Razorpay idempotency key.
       throw new Error(
         `Razorpay refund request failed (${response.status}): ${errorBody}`,
       );
     }
 
-    const result =
-      (await response.json()) as RazorpayRefundResponse;
+    const result = (await response.json()) as RazorpayRefundResponse;
 
     if (
       !result.id ||
@@ -163,11 +180,16 @@ export class RefundProcessor implements OnModuleInit, OnModuleDestroy {
     }
 
     if (result.status === 'failed') {
-      await this.prisma.refund.update({
-        where: { id: refund.id },
+      await this.prisma.refund.updateMany({
+        where: {
+          id: refund.id,
+          status: 'PROCESSING',
+          providerRefundId: null,
+        },
         data: {
           status: 'FAILED',
           providerRefundId: result.id,
+          processingLeaseUntil: null,
           failureReason: 'Razorpay reported that the refund failed',
         },
       });
@@ -175,23 +197,26 @@ export class RefundProcessor implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
-    // Razorpay accepted the refund. Keep it PROCESSING until
-    // a verified refund webhook confirms its final status.
-    await this.prisma.refund.update({
-      where: { id: refund.id },
-      data: {
+    // Razorpay accepted the refund.
+    // Keep it PROCESSING until the verified webhook confirms
+    // its final status.
+    await this.prisma.refund.updateMany({
+      where: {
+        id: refund.id,
         status: 'PROCESSING',
+        providerRefundId: null,
+      },
+      data: {
         providerRefundId: result.id,
+        processingLeaseUntil: null,
         failureReason: null,
       },
     });
 
-    this.logger.log(
-      `Razorpay refund submitted: ${refund.id} -> ${result.id}`,
-    );
+    this.logger.log(`Razorpay refund submitted: ${refund.id} -> ${result.id}`);
   }
 
-  async onModuleDestroy() {
+  async onModuleDestroy(): Promise<void> {
     if (this.worker) {
       await this.worker.close();
     }
