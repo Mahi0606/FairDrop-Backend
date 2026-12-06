@@ -259,11 +259,13 @@ model OutboxEvent {
   id            String       @id @default(uuid()) @db.Uuid
   eventType     String
   aggregateId   String       @db.Uuid
+  dedupeKey     String       @unique
   payload       Json
 
   status        OutboxStatus @default(PENDING)
   attempts      Int          @default(0)
   nextAttemptAt DateTime     @default(now())
+  lockedAt      DateTime?
   lastError     String?
 
   createdAt     DateTime     @default(now())
