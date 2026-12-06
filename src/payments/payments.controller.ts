@@ -4,9 +4,12 @@ import {
   Headers,
   Post,
   Req,
+  UnauthorizedException,
   UseGuards,
+  BadRequestException,
 } from '@nestjs/common';
-import { Request } from 'express';
+import type { RawBodyRequest } from '@nestjs/common';
+import type { Request } from 'express';
 
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CreatePaymentOrderDto } from './dto/create-payment-order.dto';
@@ -21,11 +24,11 @@ interface AuthenticatedRequest extends Request {
 }
 
 @Controller('payments')
-@UseGuards(JwtAuthGuard)
 export class PaymentsController {
   constructor(private readonly paymentsService: PaymentsService) {}
 
   @Post('order')
+  @UseGuards(JwtAuthGuard)
   createPaymentOrder(
     @Body() dto: CreatePaymentOrderDto,
     @Headers('idempotency-key') idempotencyKey: string,
@@ -35,6 +38,31 @@ export class PaymentsController {
       dto.holdId,
       request.user.id,
       idempotencyKey,
+    );
+  }
+
+  @Post('webhook')
+  async handleWebhook(
+    @Headers('x-razorpay-signature') signature: string,
+    @Headers('x-razorpay-event-id') eventId: string,
+    @Body() payload: Record<string, unknown>,
+    @Req() request: RawBodyRequest<Request>,
+  ) {
+    if (!request.rawBody || !signature) {
+      throw new UnauthorizedException('Invalid webhook request');
+    }
+
+    if (!eventId || typeof payload?.event !== 'string') {
+      throw new BadRequestException('Missing webhook event details');
+    }
+
+    // Always verify the signature before trusting or storing the payload.
+    this.paymentsService.verifyWebhookSignature(request.rawBody, signature);
+
+    return this.paymentsService.registerWebhookEvent(
+      eventId,
+      payload.event,
+      payload,
     );
   }
 }
