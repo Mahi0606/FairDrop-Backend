@@ -346,6 +346,7 @@ export class PaymentsService {
       }
 
       const now = new Date();
+      let shouldRefund = false;
 
       if (hold.status === 'ACTIVE' && hold.expiresAt > now) {
         // Convert the reservation into a sale.
@@ -401,6 +402,8 @@ export class PaymentsService {
           data: { status: 'EXPIRED' },
         });
 
+        shouldRefund = true;
+
         if (expired.count === 1) {
           const released = await tx.ticketType.updateMany({
             where: {
@@ -428,6 +431,24 @@ export class PaymentsService {
         await tx.booking.updateMany({
           where: { id: payment.bookingId, status: 'PENDING' },
           data: { status: 'EXPIRED' },
+        });
+
+        shouldRefund = true;
+      }
+
+      if (shouldRefund) {
+        await tx.refund.upsert({
+          where: {
+            idempotencyKey: `late-payment-refund:${payment.id}`,
+          },
+          create: {
+            paymentId: payment.id,
+            amount: payment.amount,
+            idempotencyKey: `late-payment-refund:${payment.id}`,
+            reason: 'Payment captured after ticket hold expired',
+            status: 'PENDING',
+          },
+          update: {},
         });
       }
 

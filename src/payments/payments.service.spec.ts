@@ -72,6 +72,15 @@ describe('PaymentsService', () => {
     booking: {
       updateMany: jest.fn<(...args: unknown[]) => Promise<unknown>>(),
     },
+
+    refund: {
+      upsert: jest
+        .fn<() => Promise<{ id: string; status: string }>>()
+        .mockResolvedValue({
+          id: 'refund-123',
+          status: 'PENDING',
+        }),
+    },
   };
 
   beforeEach(async () => {
