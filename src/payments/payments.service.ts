@@ -14,7 +14,6 @@ import Razorpay from 'razorpay';
 import { PrismaService } from '../prisma/prisma.service';
 import { BookingsService } from '../bookings/bookings.service';
 import { Prisma } from '../../generated/prisma';
-import { RefundQueue } from '../refunds/refund.queue';
 
 @Injectable()
 export class PaymentsService {
@@ -24,7 +23,6 @@ export class PaymentsService {
     private readonly prisma: PrismaService,
     private readonly configService: ConfigService,
     private readonly bookingsService: BookingsService,
-    private readonly refundQueue: RefundQueue,
   ) {
     const keyId = this.configService.get<string>('RAZORPAY_KEY_ID');
     const keySecret = this.configService.get<string>('RAZORPAY_KEY_SECRET');
@@ -269,10 +267,6 @@ export class PaymentsService {
       throw new ConflictException('Invalid captured payment payload');
     }
 
-    // Store the refund ID outside the transaction.
-    // It will be populated only if the hold has expired.
-    let refundId: string | null = null;
-
     await this.prisma.$transaction(async (tx) => {
       // Serialize concurrent deliveries of this webhook event.
       await tx.$queryRaw`
@@ -476,7 +470,20 @@ export class PaymentsService {
           update: {},
         });
 
-        refundId = refund.id;
+        await tx.outboxEvent.upsert({
+          where: {
+            dedupeKey: `refund.process:${refund.id}`,
+          },
+          create: {
+            eventType: 'refund.process',
+            aggregateId: refund.id,
+            dedupeKey: `refund.process:${refund.id}`,
+            payload: {
+              refundId: refund.id,
+            },
+          },
+          update: {},
+        });
       }
 
       // Record the actual capture even if the hold expired.
@@ -498,11 +505,6 @@ export class PaymentsService {
         },
       });
     });
-
-    // Schedule the refund only after the database transaction commits.
-    if (refundId) {
-      await this.refundQueue.scheduleRefund(refundId);
-    }
   }
 
   private async processRefundWebhook(

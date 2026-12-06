@@ -7,7 +7,6 @@ import { PaymentsService } from './payments.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { BookingsService } from '../bookings/bookings.service';
 import { Prisma } from '../../generated/prisma/index.js';
-import { RefundQueue } from '../refunds/refund.queue';
 
 describe('PaymentsService', () => {
   let service: PaymentsService;
@@ -43,11 +42,6 @@ describe('PaymentsService', () => {
   // Mock BookingsService
   const mockBookingsService = {
     createBooking: jest.fn(),
-  };
-
-  // Mock RefundQueue
-  const mockRefundQueue = {
-    scheduleRefund: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
   };
 
   // Shared transaction mock.
@@ -90,6 +84,9 @@ describe('PaymentsService', () => {
           status: 'PENDING',
         }),
     },
+    outboxEvent: {
+      upsert: jest.fn(),
+    },
   };
 
   beforeEach(async () => {
@@ -121,10 +118,6 @@ describe('PaymentsService', () => {
         {
           provide: BookingsService,
           useValue: mockBookingsService,
-        },
-        {
-          provide: RefundQueue,
-          useValue: mockRefundQueue,
         },
       ],
     }).compile();
@@ -385,7 +378,7 @@ describe('PaymentsService', () => {
       );
 
       expect(result.status).toBe('PROCESSED');
-      expect(mockRefundQueue.scheduleRefund).not.toHaveBeenCalled();
+      expect(mockTransaction.outboxEvent.upsert).not.toHaveBeenCalled();
     });
 
     it('should expire the booking and release inventory when payment is captured after hold expiry', async () => {
@@ -533,8 +526,24 @@ describe('PaymentsService', () => {
 
       expect(result.status).toBe('PROCESSED');
       // Verify that the late payment refund was scheduled.
-      expect(mockRefundQueue.scheduleRefund).toHaveBeenCalledTimes(1);
-      expect(mockRefundQueue.scheduleRefund).toHaveBeenCalledWith('refund-123');
+      expect(mockTransaction.outboxEvent.upsert).toHaveBeenCalledTimes(1);
+
+      expect(mockTransaction.outboxEvent.upsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            dedupeKey: 'refund.process:refund-123',
+          },
+          create: expect.objectContaining({
+            eventType: 'refund.process',
+            aggregateId: 'refund-123',
+            dedupeKey: 'refund.process:refund-123',
+            payload: {
+              refundId: 'refund-123',
+            },
+          }),
+          update: {},
+        }),
+      );
     });
 
     it('should reject a captured payment when the amount does not match the booking', async () => {
