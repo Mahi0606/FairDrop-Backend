@@ -14,6 +14,7 @@ import Razorpay from 'razorpay';
 import { PrismaService } from '../prisma/prisma.service';
 import { BookingsService } from '../bookings/bookings.service';
 import { Prisma } from '../../generated/prisma';
+import { RefundQueue } from '../refunds/refund.queue';
 
 @Injectable()
 export class PaymentsService {
@@ -23,6 +24,7 @@ export class PaymentsService {
     private readonly prisma: PrismaService,
     private readonly configService: ConfigService,
     private readonly bookingsService: BookingsService,
+    private readonly refundQueue: RefundQueue,
   ) {
     const keyId = this.configService.get<string>('RAZORPAY_KEY_ID');
     const keySecret = this.configService.get<string>('RAZORPAY_KEY_SECRET');
@@ -211,11 +213,19 @@ export class PaymentsService {
     try {
       if (eventType === 'payment.captured') {
         await this.processCapturedPayment(event.id, payload);
+      } else if (
+        eventType === 'refund.processed' ||
+        eventType === 'refund.failed'
+      ) {
+        await this.processRefundWebhook(event.id, eventType, payload);
       } else {
-        // Other event types are intentionally ignored for now.
+        // Ignore unsupported events.
         await this.prisma.webhookEvent.update({
           where: { id: event.id },
-          data: { status: 'PROCESSED', processedAt: new Date() },
+          data: {
+            status: 'PROCESSED',
+            processedAt: new Date(),
+          },
         });
       }
 
@@ -259,13 +269,17 @@ export class PaymentsService {
       throw new ConflictException('Invalid captured payment payload');
     }
 
+    // Store the refund ID outside the transaction.
+    // It will be populated only if the hold has expired.
+    let refundId: string | null = null;
+
     await this.prisma.$transaction(async (tx) => {
       // Serialize concurrent deliveries of this webhook event.
       await tx.$queryRaw`
-        SELECT id FROM "WebhookEvent"
-        WHERE id = ${webhookEventId}::uuid
-        FOR UPDATE
-      `;
+      SELECT id FROM "WebhookEvent"
+      WHERE id = ${webhookEventId}::uuid
+      FOR UPDATE
+    `;
 
       const webhookEvent = await tx.webhookEvent.findUnique({
         where: { id: webhookEventId },
@@ -277,10 +291,10 @@ export class PaymentsService {
 
       // Lock the payment before reading or changing its state.
       await tx.$queryRaw`
-        SELECT id FROM "Payment"
-        WHERE "providerOrderId" = ${orderId}
-        FOR UPDATE
-      `;
+      SELECT id FROM "Payment"
+      WHERE "providerOrderId" = ${orderId}
+      FOR UPDATE
+    `;
 
       const payment = await tx.payment.findUnique({
         where: { providerOrderId: orderId },
@@ -309,7 +323,7 @@ export class PaymentsService {
       }
 
       // The same payment may arrive through a different webhook event ID.
-      // Do not process its inventory or booking transitions again.
+      // Do not process inventory or booking transitions again.
       if (payment.status === 'SUCCESS') {
         if (payment.providerPaymentId !== razorpayPaymentId) {
           throw new ConflictException(
@@ -330,12 +344,12 @@ export class PaymentsService {
       }
 
       // Lock the hold. The expiry worker also updates this row,
-      // so the two operations cannot release/convert inventory together.
+      // so both operations cannot release/convert inventory together.
       await tx.$queryRaw`
-        SELECT id FROM "TicketHold"
-        WHERE id = ${payment.booking.holdId}::uuid
-        FOR UPDATE
-      `;
+      SELECT id FROM "TicketHold"
+      WHERE id = ${payment.booking.holdId}::uuid
+      FOR UPDATE
+    `;
 
       const hold = await tx.ticketHold.findUnique({
         where: { id: payment.booking.holdId },
@@ -381,7 +395,10 @@ export class PaymentsService {
         }
 
         const bookingUpdate = await tx.booking.updateMany({
-          where: { id: payment.bookingId, status: 'PENDING' },
+          where: {
+            id: payment.bookingId,
+            status: 'PENDING',
+          },
           data: { status: 'CONFIRMED' },
         });
 
@@ -402,8 +419,6 @@ export class PaymentsService {
           data: { status: 'EXPIRED' },
         });
 
-        shouldRefund = true;
-
         if (expired.count === 1) {
           const released = await tx.ticketType.updateMany({
             where: {
@@ -423,21 +438,31 @@ export class PaymentsService {
         }
 
         await tx.booking.updateMany({
-          where: { id: payment.bookingId, status: 'PENDING' },
+          where: {
+            id: payment.bookingId,
+            status: 'PENDING',
+          },
           data: { status: 'EXPIRED' },
         });
+
+        shouldRefund = true;
       } else {
         // The hold was already expired or otherwise unavailable.
         await tx.booking.updateMany({
-          where: { id: payment.bookingId, status: 'PENDING' },
+          where: {
+            id: payment.bookingId,
+            status: 'PENDING',
+          },
           data: { status: 'EXPIRED' },
         });
 
         shouldRefund = true;
       }
 
+      // Create the refund record in the same transaction as payment capture.
+      // The deterministic key prevents duplicate automatic refunds.
       if (shouldRefund) {
-        await tx.refund.upsert({
+        const refund = await tx.refund.upsert({
           where: {
             idempotencyKey: `late-payment-refund:${payment.id}`,
           },
@@ -450,10 +475,12 @@ export class PaymentsService {
           },
           update: {},
         });
+
+        refundId = refund.id;
       }
 
       // Record the actual capture even if the hold expired.
-      // Do not mark REFUNDED until Razorpay confirms a refund.
+      // Do not mark REFUNDED until Razorpay confirms the refund.
       await tx.payment.update({
         where: { id: payment.id },
         data: {
@@ -466,6 +493,160 @@ export class PaymentsService {
         where: { id: webhookEventId },
         data: {
           paymentId: payment.id,
+          status: 'PROCESSED',
+          processedAt: new Date(),
+        },
+      });
+    });
+
+    // Schedule the refund only after the database transaction commits.
+    if (refundId) {
+      await this.refundQueue.scheduleRefund(refundId);
+    }
+  }
+
+  private async processRefundWebhook(
+    webhookEventId: string,
+    eventType: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const refundPayload = payload.refund as
+      { entity?: Record<string, unknown> } | undefined;
+
+    const razorpayRefund = refundPayload?.entity;
+
+    const providerRefundId = razorpayRefund?.id;
+    const providerPaymentId = razorpayRefund?.payment_id;
+    const amount = razorpayRefund?.amount;
+    const status = razorpayRefund?.status;
+
+    if (
+      typeof providerRefundId !== 'string' ||
+      typeof providerPaymentId !== 'string' ||
+      typeof amount !== 'number' ||
+      !Number.isInteger(amount) ||
+      amount <= 0
+    ) {
+      throw new ConflictException('Invalid refund webhook payload');
+    }
+
+    const expectedStatus =
+      eventType === 'refund.processed' ? 'processed' : 'failed';
+
+    if (status !== expectedStatus) {
+      throw new ConflictException('Refund status does not match event type');
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+      SELECT id FROM "WebhookEvent"
+      WHERE id = ${webhookEventId}::uuid
+      FOR UPDATE
+    `;
+
+      const webhookEvent = await tx.webhookEvent.findUnique({
+        where: { id: webhookEventId },
+      });
+
+      if (!webhookEvent || webhookEvent.status === 'PROCESSED') {
+        return;
+      }
+
+      // First read identifies which Payment row must be locked.
+      const initialRefund = await tx.refund.findUnique({
+        where: { providerRefundId },
+      });
+
+      if (!initialRefund) {
+        throw new NotFoundException('Refund not found');
+      }
+
+      // Serialize all refund updates belonging to this payment.
+      await tx.$queryRaw`
+      SELECT id FROM "Payment"
+      WHERE id = ${initialRefund.paymentId}::uuid
+      FOR UPDATE
+    `;
+
+      // Lock the refund after locking its payment.
+      await tx.$queryRaw`
+      SELECT id FROM "Refund"
+      WHERE id = ${initialRefund.id}::uuid
+      FOR UPDATE
+    `;
+
+      const refund = await tx.refund.findUnique({
+        where: { id: initialRefund.id },
+        include: { payment: true },
+      });
+
+      if (!refund) {
+        throw new NotFoundException('Refund not found');
+      }
+
+      if (
+        refund.payment.providerPaymentId !== providerPaymentId ||
+        refund.amount !== amount
+      ) {
+        throw new ConflictException('Refund details do not match');
+      }
+
+      if (refund.status === 'SUCCESS' && eventType === 'refund.failed') {
+        throw new ConflictException(
+          'A completed refund cannot be marked as failed',
+        );
+      }
+
+      if (eventType === 'refund.processed') {
+        await tx.refund.update({
+          where: { id: refund.id },
+          data: {
+            status: 'SUCCESS',
+            processedAt: new Date(),
+            failureReason: null,
+          },
+        });
+
+        const successfulRefunds = await tx.refund.aggregate({
+          where: {
+            paymentId: refund.paymentId,
+            status: 'SUCCESS',
+          },
+          _sum: { amount: true },
+        });
+
+        const refundedAmount = successfulRefunds._sum.amount ?? 0;
+
+        if (refundedAmount > refund.payment.amount) {
+          throw new ConflictException(
+            'Total refunded amount exceeds the original payment',
+          );
+        }
+
+        await tx.payment.update({
+          where: { id: refund.paymentId },
+          data: {
+            status:
+              refundedAmount === refund.payment.amount
+                ? 'REFUNDED'
+                : 'PARTIALLY_REFUNDED',
+          },
+        });
+      } else {
+        await tx.refund.update({
+          where: { id: refund.id },
+          data: {
+            status: 'FAILED',
+            failureReason: 'Razorpay reported that the refund failed',
+          },
+        });
+      }
+
+      await tx.webhookEvent.update({
+        where: { id: webhookEventId },
+        data: {
+          paymentId: refund.paymentId,
+          refundId: refund.id,
           status: 'PROCESSED',
           processedAt: new Date(),
         },

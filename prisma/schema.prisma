@@ -44,8 +44,16 @@ enum BookingStatus {
 enum PaymentStatus {
   CREATED
   SUCCESS
-  FAILED
+  PARTIALLY_REFUNDED
   REFUNDED
+  FAILED
+}
+
+enum RefundStatus {
+  PENDING
+  PROCESSING
+  SUCCESS
+  FAILED
 }
 
 enum WebhookStatus {
@@ -70,20 +78,20 @@ model User {
 }
 
 model Event {
-  id           String      @id @default(uuid()) @db.Uuid
-  organizerId  String      @db.Uuid
-  title        String
-  slug         String      @unique
-  description  String      @db.Text
-  venue        String
-  startsAt     DateTime
-  endsAt       DateTime
-  salesStartAt DateTime
-  salesEndAt   DateTime
-  status       EventStatus @default(DRAFT)
-  createdAt    DateTime    @default(now())
-  updatedAt    DateTime    @updatedAt
-  queueSequenceCounter  BigInt   @default(0)
+  id                     String      @id @default(uuid()) @db.Uuid
+  organizerId            String      @db.Uuid
+  title                  String
+  slug                   String      @unique
+  description            String      @db.Text
+  venue                  String
+  startsAt               DateTime
+  endsAt                 DateTime
+  salesStartAt           DateTime
+  salesEndAt             DateTime
+  status                 EventStatus @default(DRAFT)
+  createdAt              DateTime    @default(now())
+  updatedAt              DateTime    @updatedAt
+  queueSequenceCounter   BigInt      @default(0)
   queueCohortFinalizedAt DateTime?
 
   organizer    User         @relation("EventOrganizer", fields: [organizerId], references: [id])
@@ -125,8 +133,8 @@ model QueueEntry {
   expiresAt          DateTime?
   createdAt          DateTime    @default(now())
   updatedAt          DateTime    @updatedAt
-  isPreSale           Boolean     @default(false)
-  cohortOrder         BigInt?
+  isPreSale          Boolean     @default(false)
+  cohortOrder        BigInt?
 
   event Event @relation(fields: [eventId], references: [id], onDelete: Cascade)
   user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -182,8 +190,8 @@ model Booking {
 
 model Payment {
   id                String        @id @default(uuid()) @db.Uuid
-  bookingId         String        @unique     @db.Uuid
-  providerOrderId   String?        @unique
+  bookingId         String        @unique @db.Uuid
+  providerOrderId   String?       @unique
   providerPaymentId String?       @unique
   amount            Int
   status            PaymentStatus @default(CREATED)
@@ -191,6 +199,7 @@ model Payment {
   createdAt         DateTime      @default(now())
   updatedAt         DateTime      @updatedAt
 
+  refunds       Refund[]
   booking       Booking        @relation(fields: [bookingId], references: [id])
   webhookEvents WebhookEvent[]
 
@@ -207,7 +216,34 @@ model WebhookEvent {
   processedAt     DateTime?
   createdAt       DateTime      @default(now())
 
-  payment Payment? @relation(fields: [paymentId], references: [id])
+  payment  Payment? @relation(fields: [paymentId], references: [id])
+  refundId String?  @db.Uuid
+  refund   Refund?  @relation(fields: [refundId], references: [id])
 
+  @@index([refundId])
+  @@index([status, createdAt])
+}
+
+model Refund {
+  id        String @id @default(uuid()) @db.Uuid
+  paymentId String @db.Uuid
+
+  providerRefundId String?      @unique
+  amount           Int
+  status           RefundStatus @default(PENDING)
+
+  idempotencyKey String  @unique
+  reason         String? @db.Text
+  failureReason  String? @db.Text
+
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  processedAt DateTime?
+
+  payment Payment @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+
+  webhookEvents WebhookEvent[]
+
+  @@index([paymentId, status])
   @@index([status, createdAt])
 }

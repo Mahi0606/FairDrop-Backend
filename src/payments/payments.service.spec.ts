@@ -7,6 +7,7 @@ import { PaymentsService } from './payments.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { BookingsService } from '../bookings/bookings.service';
 import { Prisma } from '../../generated/prisma/index.js';
+import { RefundQueue } from '../refunds/refund.queue';
 
 describe('PaymentsService', () => {
   let service: PaymentsService;
@@ -44,6 +45,11 @@ describe('PaymentsService', () => {
     createBooking: jest.fn(),
   };
 
+  // Mock RefundQueue
+  const mockRefundQueue = {
+    scheduleRefund: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
+  };
+
   // Shared transaction mock.
   // The same object is injected into every transaction callback
   // and inspected by our test assertions.
@@ -74,6 +80,9 @@ describe('PaymentsService', () => {
     },
 
     refund: {
+      findUnique: jest.fn<(...args: unknown[]) => Promise<unknown>>(),
+      update: jest.fn<(...args: unknown[]) => Promise<unknown>>(),
+      aggregate: jest.fn<(...args: unknown[]) => Promise<unknown>>(),
       upsert: jest
         .fn<() => Promise<{ id: string; status: string }>>()
         .mockResolvedValue({
@@ -112,6 +121,10 @@ describe('PaymentsService', () => {
         {
           provide: BookingsService,
           useValue: mockBookingsService,
+        },
+        {
+          provide: RefundQueue,
+          useValue: mockRefundQueue,
         },
       ],
     }).compile();
@@ -372,6 +385,7 @@ describe('PaymentsService', () => {
       );
 
       expect(result.status).toBe('PROCESSED');
+      expect(mockRefundQueue.scheduleRefund).not.toHaveBeenCalled();
     });
 
     it('should expire the booking and release inventory when payment is captured after hold expiry', async () => {
@@ -518,6 +532,9 @@ describe('PaymentsService', () => {
       );
 
       expect(result.status).toBe('PROCESSED');
+      // Verify that the late payment refund was scheduled.
+      expect(mockRefundQueue.scheduleRefund).toHaveBeenCalledTimes(1);
+      expect(mockRefundQueue.scheduleRefund).toHaveBeenCalledWith('refund-123');
     });
 
     it('should reject a captured payment when the amount does not match the booking', async () => {
@@ -706,6 +723,237 @@ describe('PaymentsService', () => {
           }),
         }),
       );
+    });
+
+    describe('refund webhook processing', () => {
+      const webhookEventId = 'webhook-refund-123';
+      const refundId = 'refund-123';
+      const paymentId = 'payment-refund-123';
+      const providerRefundId = 'rfnd_123';
+      const providerPaymentId = 'pay_123';
+
+      const createRefundPayload = (
+        event: 'refund.processed' | 'refund.failed',
+      ) => ({
+        event,
+        refund: {
+          entity: {
+            id: providerRefundId,
+            payment_id: providerPaymentId,
+            amount: 2000,
+            status: event === 'refund.processed' ? 'processed' : 'failed',
+          },
+        },
+      });
+
+      const setupRefundWebhook = async (
+        event: 'refund.processed' | 'refund.failed',
+        currentStatus = 'PROCESSING',
+      ) => {
+        mockPrismaService.webhookEvent.create.mockResolvedValue({
+          id: webhookEventId,
+          providerEventId: 'event-refund-123',
+          eventType: event,
+          status: 'RECEIVED',
+        });
+
+        mockTransaction.webhookEvent.findUnique.mockResolvedValue({
+          id: webhookEventId,
+          status: 'RECEIVED',
+        });
+
+        mockTransaction.refund.findUnique
+          .mockResolvedValueOnce({
+            id: refundId,
+            paymentId,
+          })
+          .mockResolvedValueOnce({
+            id: refundId,
+            paymentId,
+            amount: 2000,
+            status: currentStatus,
+            payment: {
+              id: paymentId,
+              amount: 2000,
+              providerPaymentId,
+              status: 'SUCCESS',
+            },
+          });
+
+        mockTransaction.refund.update.mockResolvedValue({
+          id: refundId,
+          status: event === 'refund.processed' ? 'SUCCESS' : 'FAILED',
+        });
+
+        mockTransaction.refund.aggregate.mockResolvedValue({
+          _sum: { amount: 2000 },
+        });
+
+        mockTransaction.payment.update.mockResolvedValue({
+          id: paymentId,
+          status: 'REFUNDED',
+        });
+
+        mockTransaction.webhookEvent.update.mockResolvedValue({
+          id: webhookEventId,
+          status: 'PROCESSED',
+        });
+
+        return service.registerWebhookEvent(
+          'event-refund-123',
+          event,
+          createRefundPayload(event),
+        );
+      };
+
+      it('should mark the refund and payment as fully refunded', async () => {
+        await setupRefundWebhook('refund.processed');
+
+        expect(mockTransaction.refund.update).toHaveBeenCalledWith({
+          where: { id: refundId },
+          data: {
+            status: 'SUCCESS',
+            processedAt: expect.any(Date),
+            failureReason: null,
+          },
+        });
+
+        expect(mockTransaction.refund.aggregate).toHaveBeenCalledWith({
+          where: {
+            paymentId,
+            status: 'SUCCESS',
+          },
+          _sum: { amount: true },
+        });
+
+        expect(mockTransaction.payment.update).toHaveBeenCalledWith({
+          where: { id: paymentId },
+          data: { status: 'REFUNDED' },
+        });
+
+        expect(mockTransaction.webhookEvent.update).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: { id: webhookEventId },
+            data: expect.objectContaining({
+              paymentId,
+              refundId,
+              status: 'PROCESSED',
+            }),
+          }),
+        );
+      });
+
+      it('should mark the payment as partially refunded', async () => {
+        mockPrismaService.webhookEvent.create.mockResolvedValue({
+          id: webhookEventId,
+          status: 'RECEIVED',
+        });
+
+        mockTransaction.webhookEvent.findUnique.mockResolvedValue({
+          id: webhookEventId,
+          status: 'RECEIVED',
+        });
+
+        mockTransaction.refund.findUnique
+          .mockResolvedValueOnce({ id: refundId, paymentId })
+          .mockResolvedValueOnce({
+            id: refundId,
+            paymentId,
+            amount: 1000,
+            status: 'PROCESSING',
+            payment: {
+              id: paymentId,
+              amount: 2000,
+              providerPaymentId,
+              status: 'SUCCESS',
+            },
+          });
+
+        mockTransaction.refund.update.mockResolvedValue({ id: refundId });
+        mockTransaction.refund.aggregate.mockResolvedValue({
+          _sum: { amount: 1000 },
+        });
+
+        await service.registerWebhookEvent(
+          'event-partial-refund',
+          'refund.processed',
+          {
+            event: 'refund.processed',
+            refund: {
+              entity: {
+                id: providerRefundId,
+                payment_id: providerPaymentId,
+                amount: 1000,
+                status: 'processed',
+              },
+            },
+          },
+        );
+
+        expect(mockTransaction.payment.update).toHaveBeenCalledWith({
+          where: { id: paymentId },
+          data: { status: 'PARTIALLY_REFUNDED' },
+        });
+      });
+
+      it('should mark the refund as failed without changing payment status', async () => {
+        await setupRefundWebhook('refund.failed');
+
+        expect(mockTransaction.refund.update).toHaveBeenCalledWith({
+          where: { id: refundId },
+          data: {
+            status: 'FAILED',
+            failureReason: 'Razorpay reported that the refund failed',
+          },
+        });
+
+        expect(mockTransaction.payment.update).not.toHaveBeenCalled();
+        expect(mockTransaction.refund.aggregate).not.toHaveBeenCalled();
+      });
+
+      it('should reject a refund with a mismatched amount', async () => {
+        mockPrismaService.webhookEvent.create.mockResolvedValue({
+          id: webhookEventId,
+          status: 'RECEIVED',
+        });
+
+        mockTransaction.webhookEvent.findUnique.mockResolvedValue({
+          id: webhookEventId,
+          status: 'RECEIVED',
+        });
+
+        mockTransaction.refund.findUnique
+          .mockResolvedValueOnce({
+            id: refundId,
+            paymentId,
+          })
+          .mockResolvedValueOnce({
+            id: refundId,
+            paymentId,
+            amount: 2000,
+            status: 'PROCESSING',
+            payment: {
+              id: paymentId,
+              amount: 2000,
+              providerPaymentId,
+              status: 'SUCCESS',
+            },
+          });
+
+        const payload = createRefundPayload('refund.processed');
+
+        payload.refund.entity.amount = 1000;
+
+        await expect(
+          service.registerWebhookEvent(
+            'event-refund-invalid',
+            'refund.processed',
+            payload,
+          ),
+        ).rejects.toThrow();
+
+        expect(mockTransaction.payment.update).not.toHaveBeenCalled();
+      });
     });
   });
 });
