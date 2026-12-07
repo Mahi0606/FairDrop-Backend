@@ -7,6 +7,7 @@ import { PaymentsService } from './payments.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { BookingsService } from '../bookings/bookings.service';
 import { Prisma } from '../../generated/prisma/index.js';
+import { RedisService } from '../redis/redis.service';
 
 describe('PaymentsService', () => {
   let service: PaymentsService;
@@ -91,8 +92,20 @@ describe('PaymentsService', () => {
     },
   };
 
+  const mockRedisClient = {
+    set: jest.fn<(...args: unknown[]) => Promise<string | null>>(),
+
+    eval: jest.fn<(...args: unknown[]) => Promise<unknown>>(),
+  };
+
+  const mockRedisService = {
+    getClient: jest.fn(() => mockRedisClient),
+  };
+
   beforeEach(async () => {
     jest.clearAllMocks();
+    mockRedisClient.set.mockReset();
+    mockRedisClient.eval.mockReset();
 
     // Simulate Prisma interactive transactions.
     // The callback receives our shared transaction mock.
@@ -120,6 +133,10 @@ describe('PaymentsService', () => {
         {
           provide: BookingsService,
           useValue: mockBookingsService,
+        },
+        {
+          provide: RedisService,
+          useValue: mockRedisService,
         },
       ],
     }).compile();
@@ -159,6 +176,62 @@ describe('PaymentsService', () => {
 
   it('should be defined', () => {
     expect(service).toBeDefined();
+  });
+
+  describe('payment distributed lock', () => {
+    const bookingId = 'booking-lock-123';
+    const lockToken = 'test-lock-token';
+
+    it('should acquire the lock successfully', async () => {
+      mockRedisClient.set.mockResolvedValue('OK');
+
+      const result = await (service as any).acquirePaymentLock(
+        bookingId,
+        lockToken,
+      );
+
+      expect(result).toBe(true);
+
+      expect(mockRedisClient.set).toHaveBeenCalledWith(
+        `payment:order-lock:${bookingId}`,
+        lockToken,
+        'PX',
+        60000,
+        'NX',
+      );
+    });
+
+    it('should reject lock acquisition when another request holds it', async () => {
+      mockRedisClient.set.mockResolvedValue(null);
+
+      const result = await (service as any).acquirePaymentLock(
+        bookingId,
+        lockToken,
+      );
+
+      expect(result).toBe(false);
+    });
+
+    it('should release the lock using its ownership token', async () => {
+      mockRedisClient.eval.mockResolvedValue(1);
+
+      await (service as any).releasePaymentLock(bookingId, lockToken);
+
+      expect(mockRedisClient.eval).toHaveBeenCalledWith(
+        expect.stringContaining("redis.call('GET', KEYS[1])"),
+        1,
+        `payment:order-lock:${bookingId}`,
+        lockToken,
+      );
+    });
+
+    it('should not delete a lock owned by another request', async () => {
+      mockRedisClient.eval.mockResolvedValue(0);
+
+      await (service as any).releasePaymentLock(bookingId, lockToken);
+
+      expect(mockRedisClient.eval).toHaveBeenCalledTimes(1);
+    });
   });
 
   // -----------------------------------------

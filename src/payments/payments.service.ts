@@ -6,7 +6,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 
-import { createHmac, timingSafeEqual } from 'crypto';
+import { createHmac, timingSafeEqual, randomUUID } from 'crypto';
 
 import { ConfigService } from '@nestjs/config';
 import Razorpay from 'razorpay';
@@ -14,6 +14,8 @@ import Razorpay from 'razorpay';
 import { PrismaService } from '../prisma/prisma.service';
 import { BookingsService } from '../bookings/bookings.service';
 import { Prisma } from '../../generated/prisma';
+
+import { RedisService } from '../redis/redis.service';
 
 @Injectable()
 export class PaymentsService {
@@ -23,6 +25,7 @@ export class PaymentsService {
     private readonly prisma: PrismaService,
     private readonly configService: ConfigService,
     private readonly bookingsService: BookingsService,
+    private readonly redisService: RedisService,
   ) {
     const keyId = this.configService.get<string>('RAZORPAY_KEY_ID');
     const keySecret = this.configService.get<string>('RAZORPAY_KEY_SECRET');
@@ -58,56 +61,70 @@ export class PaymentsService {
       throw new NotFoundException('Booking not found');
     }
 
-    // Reuse the existing payment record on retries.
-    let payment = await this.prisma.payment.findUnique({
-      where: { bookingId: booking.id },
-    });
+    const lockToken = randomUUID();
 
-    if (payment) {
-      if (payment.idempotencyKey !== idempotencyKey) {
-        throw new ConflictException(
-          'This booking already has a payment request with a different idempotency key',
-        );
-      }
+    const acquired = await this.acquirePaymentLock(booking.id, lockToken);
 
-      if (payment.providerOrderId) {
-        return this.buildCheckoutResponse(payment, booking.id);
-      }
-    } else {
-      payment = await this.prisma.payment.create({
-        data: {
-          bookingId: booking.id,
-          amount: booking.totalAmount,
-          idempotencyKey,
-          status: 'CREATED',
-        },
-      });
+    if (!acquired) {
+      throw new ConflictException(
+        'Payment order is already being created. Please retry shortly.',
+      );
     }
 
-    // Create an order only when one doesn't already exist.
     try {
-      const order = await this.razorpay.orders.create({
-        amount: booking.totalAmount,
-        currency: 'INR',
-        receipt: booking.id,
-        notes: {
-          bookingId: booking.id,
-          paymentId: payment.id,
-        },
+      // Reuse the existing payment record on retries.
+      let payment = await this.prisma.payment.findUnique({
+        where: { bookingId: booking.id },
       });
 
-      payment = await this.prisma.payment.update({
-        where: { id: payment.id },
-        data: {
-          providerOrderId: order.id,
-        },
-      });
+      if (payment) {
+        if (payment.idempotencyKey !== idempotencyKey) {
+          throw new ConflictException(
+            'This booking already has a payment request with a different idempotency key',
+          );
+        }
 
-      return this.buildCheckoutResponse(payment, booking.id);
-    } catch {
-      throw new InternalServerErrorException(
-        'Unable to create payment order. Please retry.',
-      );
+        if (payment.providerOrderId) {
+          return this.buildCheckoutResponse(payment, booking.id);
+        }
+      } else {
+        payment = await this.prisma.payment.create({
+          data: {
+            bookingId: booking.id,
+            amount: booking.totalAmount,
+            idempotencyKey,
+            status: 'CREATED',
+          },
+        });
+      }
+
+      // Create an order only when one doesn't already exist.
+      try {
+        const order = await this.razorpay.orders.create({
+          amount: booking.totalAmount,
+          currency: 'INR',
+          receipt: booking.id,
+          notes: {
+            bookingId: booking.id,
+            paymentId: payment.id,
+          },
+        });
+
+        payment = await this.prisma.payment.update({
+          where: { id: payment.id },
+          data: {
+            providerOrderId: order.id,
+          },
+        });
+
+        return this.buildCheckoutResponse(payment, booking.id);
+      } catch {
+        throw new InternalServerErrorException(
+          'Unable to create payment order. Please retry.',
+        );
+      }
+    } finally {
+      await this.releasePaymentLock(booking.id, lockToken);
     }
   }
 
@@ -662,5 +679,37 @@ export class PaymentsService {
         },
       });
     });
+  }
+
+  private async acquirePaymentLock(bookingId: string, lockToken: string) {
+    const redis = this.redisService.getClient();
+
+    const result = await redis.set(
+      `payment:order-lock:${bookingId}`,
+      lockToken,
+      'PX',
+      60000,
+      'NX',
+    );
+
+    return result === 'OK';
+  }
+
+  private async releasePaymentLock(bookingId: string, lockToken: string) {
+    const redis = this.redisService.getClient();
+
+    const releaseScript = `
+    if redis.call('GET', KEYS[1]) == ARGV[1] then
+      return redis.call('DEL', KEYS[1])
+    end
+    return 0
+  `;
+
+    await redis.eval(
+      releaseScript,
+      1,
+      `payment:order-lock:${bookingId}`,
+      lockToken,
+    );
   }
 }
