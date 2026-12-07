@@ -519,12 +519,14 @@ export class PaymentsService {
 
     const providerRefundId = razorpayRefund?.id;
     const providerPaymentId = razorpayRefund?.payment_id;
+    const receipt = razorpayRefund?.receipt;
     const amount = razorpayRefund?.amount;
     const status = razorpayRefund?.status;
 
     if (
       typeof providerRefundId !== 'string' ||
       typeof providerPaymentId !== 'string' ||
+      typeof receipt !== 'string' ||
       typeof amount !== 'number' ||
       !Number.isInteger(amount) ||
       amount <= 0
@@ -555,8 +557,10 @@ export class PaymentsService {
       }
 
       // First read identifies which Payment row must be locked.
-      const initialRefund = await tx.refund.findUnique({
-        where: { providerRefundId },
+      const initialRefund = await tx.refund.findFirst({
+        where: {
+          OR: [{ providerRefundId }, { id: receipt }],
+        },
       });
 
       if (!initialRefund) {
@@ -603,8 +607,10 @@ export class PaymentsService {
         await tx.refund.update({
           where: { id: refund.id },
           data: {
+            providerRefundId,
             status: 'SUCCESS',
             processedAt: new Date(),
+            processingLeaseUntil: null,
             failureReason: null,
           },
         });
@@ -638,7 +644,9 @@ export class PaymentsService {
         await tx.refund.update({
           where: { id: refund.id },
           data: {
+            providerRefundId,
             status: 'FAILED',
+            processingLeaseUntil: null,
             failureReason: 'Razorpay reported that the refund failed',
           },
         });

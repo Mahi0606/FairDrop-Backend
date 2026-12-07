@@ -75,6 +75,7 @@ describe('PaymentsService', () => {
 
     refund: {
       findUnique: jest.fn<(...args: unknown[]) => Promise<unknown>>(),
+      findFirst: jest.fn<(...args: unknown[]) => Promise<unknown>>(),
       update: jest.fn<(...args: unknown[]) => Promise<unknown>>(),
       aggregate: jest.fn<(...args: unknown[]) => Promise<unknown>>(),
       upsert: jest
@@ -84,6 +85,7 @@ describe('PaymentsService', () => {
           status: 'PENDING',
         }),
     },
+
     outboxEvent: {
       upsert: jest.fn(),
     },
@@ -751,6 +753,7 @@ describe('PaymentsService', () => {
             payment_id: providerPaymentId,
             amount: 2000,
             status: event === 'refund.processed' ? 'processed' : 'failed',
+            receipt: refundId,
           },
         },
       });
@@ -771,23 +774,23 @@ describe('PaymentsService', () => {
           status: 'RECEIVED',
         });
 
-        mockTransaction.refund.findUnique
-          .mockResolvedValueOnce({
-            id: refundId,
-            paymentId,
-          })
-          .mockResolvedValueOnce({
-            id: refundId,
-            paymentId,
+        mockTransaction.refund.findFirst.mockResolvedValue({
+          id: refundId,
+          paymentId,
+        });
+
+        mockTransaction.refund.findUnique.mockResolvedValue({
+          id: refundId,
+          paymentId,
+          amount: 2000,
+          status: currentStatus,
+          payment: {
+            id: paymentId,
             amount: 2000,
-            status: currentStatus,
-            payment: {
-              id: paymentId,
-              amount: 2000,
-              providerPaymentId,
-              status: 'SUCCESS',
-            },
-          });
+            providerPaymentId,
+            status: 'SUCCESS',
+          },
+        });
 
         mockTransaction.refund.update.mockResolvedValue({
           id: refundId,
@@ -824,6 +827,8 @@ describe('PaymentsService', () => {
             status: 'SUCCESS',
             processedAt: expect.any(Date),
             failureReason: null,
+            providerRefundId,
+            processingLeaseUntil: null,
           },
         });
 
@@ -863,20 +868,23 @@ describe('PaymentsService', () => {
           status: 'RECEIVED',
         });
 
-        mockTransaction.refund.findUnique
-          .mockResolvedValueOnce({ id: refundId, paymentId })
-          .mockResolvedValueOnce({
-            id: refundId,
-            paymentId,
-            amount: 1000,
-            status: 'PROCESSING',
-            payment: {
-              id: paymentId,
-              amount: 2000,
-              providerPaymentId,
-              status: 'SUCCESS',
-            },
-          });
+        mockTransaction.refund.findFirst.mockResolvedValue({
+          id: refundId,
+          paymentId,
+        });
+
+        mockTransaction.refund.findUnique.mockResolvedValue({
+          id: refundId,
+          paymentId,
+          amount: 1000,
+          status: 'PROCESSING',
+          payment: {
+            id: paymentId,
+            amount: 2000,
+            providerPaymentId,
+            status: 'SUCCESS',
+          },
+        });
 
         mockTransaction.refund.update.mockResolvedValue({ id: refundId });
         mockTransaction.refund.aggregate.mockResolvedValue({
@@ -894,6 +902,7 @@ describe('PaymentsService', () => {
                 payment_id: providerPaymentId,
                 amount: 1000,
                 status: 'processed',
+                receipt: refundId,
               },
             },
           },
@@ -913,6 +922,8 @@ describe('PaymentsService', () => {
           data: {
             status: 'FAILED',
             failureReason: 'Razorpay reported that the refund failed',
+            providerRefundId,
+            processingLeaseUntil: null,
           },
         });
 
@@ -931,23 +942,23 @@ describe('PaymentsService', () => {
           status: 'RECEIVED',
         });
 
-        mockTransaction.refund.findUnique
-          .mockResolvedValueOnce({
-            id: refundId,
-            paymentId,
-          })
-          .mockResolvedValueOnce({
-            id: refundId,
-            paymentId,
+        mockTransaction.refund.findFirst.mockResolvedValue({
+          id: refundId,
+          paymentId,
+        });
+
+        mockTransaction.refund.findUnique.mockResolvedValue({
+          id: refundId,
+          paymentId,
+          amount: 2000,
+          status: 'PROCESSING',
+          payment: {
+            id: paymentId,
             amount: 2000,
-            status: 'PROCESSING',
-            payment: {
-              id: paymentId,
-              amount: 2000,
-              providerPaymentId,
-              status: 'SUCCESS',
-            },
-          });
+            providerPaymentId,
+            status: 'SUCCESS',
+          },
+        });
 
         const payload = createRefundPayload('refund.processed');
 
